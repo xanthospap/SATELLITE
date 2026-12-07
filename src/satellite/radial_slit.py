@@ -21,7 +21,7 @@ import satellite.ratios as so
 
 def getFitsSlit(fits_fn: str, slit: dict, logger=None):
     mat = fs.rotate2d(
-        fs.loadFitsImageData(fits_fn), -1.0 * slit["PA"], slit["y"] - 1, slit["x"] - 1
+        fs.loadFitsImageData(fits_fn), fs.slit_rotation_angle(slit), slit["y"] - 1, slit["x"] - 1
     )
     return fs.getVerticalSlit(
         mat, slit["y"] - 1, slit["x"] - 1, slit["w"], slit["h"], logger
@@ -29,23 +29,8 @@ def getFitsSlit(fits_fn: str, slit: dict, logger=None):
 
 
 def getSlitCorners(fits_fn: str, slit: dict, logger=None):
-    row0 = slit["y"] - 1
-    col0 = slit["x"] - 1
-    width = slit["w"]
-    height = slit["h"]
-    angle_used = -1.0 * slit["PA"]  # this is exactly what we pass to rotate2d()
-    # Corners in ROTATED frame (the rectangle we crop)
-    corners_rot = fs._slit_box_in_rotated_rc(row0, col0, width, height)
-    # Map back to ORIGINAL frame
-    corners_orig = fs.corners_in_original_from_rotated(
-        corners_rc_rot=corners_rot,
-        center_rc=np.array([row0, col0], dtype=float),
-        angle_used_deg=angle_used,
-    )
-    # Optional: clip to image bounds (still floats, just constrained)
-    # corners_orig[:, 0] = np.clip(corners_orig[:, 0], 0, n - 1)
-    # corners_orig[:, 1] = np.clip(corners_orig[:, 1], 0, m - 1)
-    return corners_rot, corners_orig
+    """The footprint of the SAME rotated-pixel crop used by getFitsSlit."""
+    return fs.slit_corners(slit)
 
 
 def extract_ion(label):
@@ -164,9 +149,9 @@ def radial_slit_analysis(
         print("Processing slit {:d}/{:d}".format(slit_idx + 1, len(slits)))
 
         # Get corners (rotated-frame & original-frame)
-        corn_rot, corn_orig = getSlitCorners(fits["fns"], slit, None)
+        corn_rot, corn_orig = getSlitCorners(fitsd[0]["fns"], slit, None)
         for name, p in zip(["TL", "TR", "BR", "BL"], corn_orig):
-            print(f"  {slit_idx} {name} {p[0]:.3f}, {p[1]:.3f}", file=fcrn)
+            print(f"  {slit_idx} {name} {p[0]:.10f}, {p[1]:.10f}", file=fcrn)
 
         # List of submatrices (whole slit), for every FITS file
         slit_subm = []

@@ -20,7 +20,10 @@ LINE_RE = re.compile(
 
 def parse_corners_file(path, one_indexed=False):
     """
-    Returns dict: slit_id -> dict(corner_name -> (row_float, col_float))
+    Returns slit_id -> corner_name -> (row, col), in original FITS coordinates.
+
+    The *patched analysis* writes exterior pixel-edge corners at 0-based
+    coordinates. Do not pass --one-indexed for its corners output.
     """
     slits = defaultdict(dict)
     with open(path, "r") as f:
@@ -47,6 +50,32 @@ def parse_corners_file(path, one_indexed=False):
         if missing:
             raise ValueError(f"Slit {sid} missing corners: {missing}")
     return slits
+
+
+def sample_centers_from_corners(corners_rc):
+    """Reconstruct all analysis sampling centers from the 4 footprint edges.
+
+    Since the science code reports the EXTERIOR pixel edges, edge lengths
+    correspond to the numbers of extracted columns/rows. For each pixel,
+    move half a pixel along the two edge unit vectors from the TL corner.
+    No independent PA/sign convention is needed in draw_slit.
+    """
+    tl, tr, _br, bl = np.asarray(corners_rc, dtype=float)
+    u = tr - tl
+    v = bl - tl
+    width = int(round(np.linalg.norm(u)))
+    height = int(round(np.linalg.norm(v)))
+    if width < 1 or height < 1:
+        raise ValueError("Invalid slit corners: the width/height must be positive")
+    col_grid, row_grid = np.meshgrid(
+        np.arange(width, dtype=float) + 0.5,
+        np.arange(height, dtype=float) + 0.5,
+    )
+    centers_rc = (
+        tl + col_grid[..., None] * (u / width)
+        + row_grid[..., None] * (v / height)
+    )
+    return centers_rc[..., 0], centers_rc[..., 1]
 
 
 def bresenham_line(r0, c0, r1, c1):
@@ -94,14 +123,16 @@ def draw_poly_outline(data, corners_rc, value, width=1):
     corners_rc: list/array of (row, col) (floats ok; will be rounded).
     """
     n, m = data.shape
-    pts = np.asarray(corners_rc, dtype=float).round().astype(int)
-    pts[:, 0] = np.clip(pts[:, 0], 0, n - 1)
-    pts[:, 1] = np.clip(pts[:, 1], 0, m - 1)
+    # The FITS image has a discrete pixel grid, so raster outlines must be
+    # rounded. Do NOT clip polygon vertices before drawing: that can invent
+    # spurious edges along the image boundary for partially external slits.
+    pts = np.rint(np.asarray(corners_rc, dtype=float)).astype(int)
 
     edges = list(zip(pts, np.vstack([pts[1:], pts[:1]])))
-    # offsets for thickness
-    t = max(0, int((width - 1) // 2))
-    offsets = [(dr, dc) for dr in range(-t, t + 1) for dc in range(-t, t + 1)]
+    # Raster stroke width; allows even thicknesses as well.
+    stroke = max(1, int(width))
+    a, b = -(stroke // 2), (stroke + 1) // 2
+    offsets = [(dr, dc) for dr in range(a, b) for dc in range(a, b)]
 
     for (r0, c0), (r1, c1) in edges:
         rr, cc = bresenham_line(r0, c0, r1, c1)
@@ -153,11 +184,15 @@ def mark_slits_on_fits(
         hdul_out.writeto(fits_out, overwrite=True)
 
 
-def save_preview_png(corners_txt, fits_in, out_png="koko.png", one_indexed=False):
+def save_preview_png(
+    corners_txt, fits_in, out_png="koko.png", one_indexed=False, show_samples=False
+):
     """
-    Make a quicklook image with slit outlines + indices.
-    - Draws polygons from TL,TR,BR,BL points
-    - Labels each slit at its centroid with the slit index
+    Plot the analysis footprint in original FITS coordinates.
+
+    Unlike the FITS raster outline, Matplotlib polygons retain full
+    subpixel precision, so the PNG reflects the actual extracted crop's
+    rotated pixel-edge boundary (given corrected corners input).
     """
     slits = parse_corners_file(corners_txt, one_indexed=one_indexed)
 
@@ -171,6 +206,8 @@ def save_preview_png(corners_txt, fits_in, out_png="koko.png", one_indexed=False
     vmin, vmax = np.nanpercentile(img, [0.5, 99.5])
 
     fig, ax = plt.subplots(figsize=(8, 8))
+    # NumPy row increases from top to bottom in array storage; origin="lower"
+    # puts increasing row upward on the plot, consistently with corner (row,col).
     ax.imshow(img, origin="lower", cmap="gray", vmin=vmin, vmax=vmax)
 
     for sid in sorted(slits.keys()):
@@ -180,6 +217,14 @@ def save_preview_png(corners_txt, fits_in, out_png="koko.png", one_indexed=False
 
         poly = Polygon(corners_xy, fill=False, lw=1.5, ec="yellow")
         ax.add_patch(poly)
+        if show_samples:
+            sample_rows, sample_cols = sample_centers_from_corners(corners_rc)
+            # Exact output-to-input affine sample centers (not the weights of
+            # the neighboring input pixels used by bilinear interpolation).
+            ax.scatter(
+                sample_cols, sample_rows, marker=".", s=2,
+                color="cyan", alpha=0.45, linewidths=0, zorder=2,
+            )
 
         center_rc = corners_rc.mean(axis=0)
         ax.text(
@@ -203,15 +248,19 @@ def save_preview_png(corners_txt, fits_in, out_png="koko.png", one_indexed=False
 
 def main():
     p = argparse.ArgumentParser(description="Mark slit outlines on a FITS image.")
-    p.add_argument("corners_txt", help="Text file with 'Slit Corner Row, Col' lines")
+    p.add_argument("corners_txt", help="Analysis-generated *_slit_corners.dat file")
     p.add_argument("fits_in", help="Input FITS image")
     p.add_argument("-o", "--output", default="koko.fits", help="Output FITS filename")
     p.add_argument(
         "--one-indexed",
         action="store_true",
-        help="Interpret Row,Col as 1-indexed (FITS-style).",
+        help="Subtract 1 from input corners (do NOT use with analysis-generated corners).",
     )
     p.add_argument("--width", type=int, default=1, help="Outline width in pixels")
+    p.add_argument(
+        "--show-samples", action="store_true",
+        help="Also show exact affine resampling centers in koko.png",
+    )
     p.add_argument(
         "--value",
         type=float,
@@ -230,7 +279,8 @@ def main():
     )
 
     save_preview_png(
-        args.corners_txt, args.fits_in, out_png="koko.png", one_indexed=args.one_indexed
+        args.corners_txt, args.fits_in, out_png="koko.png",
+        one_indexed=args.one_indexed, show_samples=args.show_samples,
     )
 
 
